@@ -48,23 +48,107 @@ function base64Pieces(bytes) {
 }
 
 /**
- * Every text that counts as a copy of `value`: the value itself and, when it
- * has at least MIN_ENCODED_LENGTH characters, its base64 (with and without
- * padding), base64url (with and without padding), the base64 and base64url
- * characters it decides on its own wherever it starts inside longer base64
- * text (`base64Pieces`), lowercase hex, URL-encoded (RFC 3986 and
- * `encodeURIComponent`) and JSON-escaped forms. SECURITY.md lists the same
- * forms; keep the two in step.
+ * `text` without the white space and quote marks at either end: straight and
+ * curly quotes, single and double, the low quotes some languages open with,
+ * backticks, and guillemets. A value is often pasted from a chat message or a
+ * document with its quote marks still on it.
+ *
+ * Self-contained, so the card's script may embed its source. It walks in from
+ * each end rather than using a regular expression, so a long run of marks
+ * costs time in proportion to its length.
+ * @param {string} text
+ * @returns {string}
+ */
+export function withoutWrapping(text) {
+  const wrapping = /[\s"'`‘-‟«»‹›]/u
+  let start = 0
+  let end = text.length
+  while (start < end && wrapping.test(text[start])) start++
+  while (end > start && wrapping.test(text[end - 1])) end--
+  return text.slice(start, end)
+}
+
+/** `scheme://`, then everything up to the first `/`, `?` or `#`: the part that holds `user:password@host:port`. */
+const LINK_START = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*/
+
+/**
+ * The parts of a link that carries a password, `scheme://user:password@host/path?query#fragment`:
+ * the link cut off at its query string or fragment (null when it has neither)
+ * and the password as written. Null when `text` is not such a link; a link with
+ * no `user:` part, or an empty password, holds nothing more to find.
+ * The last `@` ends the user information, as in a URL parser.
+ * @param {string} text
+ * @returns {{ withoutQuery: string | null, password: string } | null}
+ */
+function linkParts(text) {
+  const start = LINK_START.exec(text)
+  if (!start) return null
+  const authority = start[0].slice(start[0].indexOf('//') + 2)
+  const at = authority.lastIndexOf('@')
+  if (at < 0) return null
+  const userinfo = authority.slice(0, at)
+  const colon = userinfo.indexOf(':')
+  const password = colon < 0 ? '' : userinfo.slice(colon + 1)
+  if (password.length === 0) return null
+  const rest = text.slice(start[0].length)
+  const cut = rest.search(/[?#]/)
+  return { withoutQuery: cut < 0 ? null : text.slice(0, start[0].length + cut), password }
+}
+
+/** @param {string} password as written in a link */
+function decoded(password) {
+  try {
+    return decodeURIComponent(password)
+  } catch {
+    // A "%" that starts no escape: a driver would read the password as written, which is already a piece.
+    return password
+  }
+}
+
+/**
+ * The texts that are each a secret in their own right, because a program that
+ * is given `value` can print any of them instead of the whole: `value` itself;
+ * without the white space and quote marks around it (a value pasted as
+ * `"postgres://…"` is used without them); and, for a link that carries a
+ * password, the link without its query string and fragment (a driver drops an
+ * option it rejects, as `?pgbouncer=true`) and the password alone, as written
+ * and URL-decoded (a driver prints `password=…` and reads the decoded form).
+ * Every piece but `value` needs MIN_ENCODED_LENGTH characters, because a
+ * shorter one turns up in ordinary output by chance.
  * @param {string} value
  * @returns {string[]}
  */
-export function copiesOf(value) {
-  if ([...value].length < MIN_ENCODED_LENGTH) return [value]
-  const bytes = Buffer.from(value, 'utf8')
+function piecesOf(value) {
+  const long = (/** @type {string} */ text) => [...text].length >= MIN_ENCODED_LENGTH
+  const pieces = new Set([value])
+  const bare = withoutWrapping(value)
+  if (long(bare)) pieces.add(bare)
+  for (const text of [...pieces]) {
+    const link = linkParts(text)
+    if (!link) continue
+    if (link.withoutQuery !== null && long(link.withoutQuery)) pieces.add(link.withoutQuery)
+    for (const password of [link.password, decoded(link.password)]) if (long(password)) pieces.add(password)
+  }
+  return [...pieces]
+}
+
+/**
+ * Every text that counts as a copy of `text`: the text itself and, when it has
+ * at least MIN_ENCODED_LENGTH characters, its base64 (with and without
+ * padding), base64url (with and without padding), the base64 and base64url
+ * characters it decides on its own wherever it starts inside longer base64
+ * text (`base64Pieces`), lowercase hex, URL-encoded (RFC 3986 and
+ * `encodeURIComponent`) and JSON-escaped forms.
+ * @param {string} text
+ * @returns {string[]}
+ */
+function formsOf(text) {
+  if ([...text].length < MIN_ENCODED_LENGTH) return [text]
+  const bytes = Buffer.from(text, 'utf8')
   const base64 = bytes.toString('base64')
   const base64url = bytes.toString('base64url')
-  return [...new Set([
-    value,
+  return [
+    text,
     base64,
     base64.replace(/=+$/, ''),
     base64url,
@@ -73,8 +157,19 @@ export function copiesOf(value) {
     bytes.toString('hex'),
     percentEncode(bytes, RFC3986_KEEP),
     percentEncode(bytes, URI_COMPONENT_KEEP),
-    JSON.stringify(value).slice(1, -1),
-  ])]
+    JSON.stringify(text).slice(1, -1),
+  ]
+}
+
+/**
+ * Every text that counts as a copy of `value`: the forms in `formsOf` of the
+ * value and of each of its pieces (`piecesOf`). SECURITY.md lists the same
+ * forms; keep the two in step.
+ * @param {string} value
+ * @returns {string[]}
+ */
+export function copiesOf(value) {
+  return [...new Set(piecesOf(value).flatMap(formsOf))]
 }
 
 /**
@@ -87,8 +182,8 @@ export function copiesOf(value) {
  * ordinary output (a trailing newline, a progress line) is never delayed.
  * Where one copy is a prefix of another, the longer one wins.
  *
- * Any other transformation (another encoding, part of the value, a hash) is
- * not caught. See SECURITY.md.
+ * Any other transformation (another encoding, another part of the value, a
+ * hash) is not caught. See SECURITY.md.
  *
  * @param {Map<string, string>} secrets name -> value
  */
